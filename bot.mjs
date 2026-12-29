@@ -1,495 +1,649 @@
-// Calm Tide Reversal v4: cross-sectional crypto perpetual momentum-reversal bot
-// for make.fun predicted-crypto-week-02 (Node 22+, stdlib only).
-//
-// Core idea: at the UTC 00:00 daily window, rank the 10 eligible perpetuals by
-// their trailing 12h return and take the two extremes as a short-horizon
-// reversal pair, long the weakest and short the strongest. Each leg is
-// bracketed with a fixed take-profit (+4%) and stop-loss (-1.5%), closed at
-// max 48h, so the strategy never churns every minute and never holds an
-// open-ended position. Orders are sliced at 25% of equity each (platform cap).
-
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, resolve } from 'node:path';
+
+function expandHome(filePath) {
+  if (filePath === '~') return homedir();
+  if (filePath.startsWith('~/')) return resolve(homedir(), filePath.slice(2));
+  return resolve(filePath);
+}
+
+function envNum(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+const CONFIG = {
+  apiTimeoutMs: 15_000,
+  ctApiKey: process.env.CT_API_KEY ?? '',
+  raceCommit8: process.env.RACE_COMMIT8 ?? '',
+  predictedApiUrl: (process.env.PREDICTED_API_URL || 'https://api.predicted.gg').replace(/\/+$/, ''),
+  hyperliquidApiUrl: process.env.HYPERLIQUID_API_URL || 'https://api.hyperliquid.xyz/info',
+  pollIntervalSec: Math.max(30, envNum('POLL_INTERVAL_SEC', 300)),
+  statePath: expandHome(process.env.STATE_PATH || '~/.hana/moneyhunter/predictedbot-reversal-state.json'),
+  ordersLogPath: expandHome(process.env.ORDERS_LOG || '~/.hana/moneyhunter/predictedbot-reversal-orders.jsonl'),
+  once: process.env.ONCE === '1',
+  grossLev: envNum('GROSS_LEV', 2.0),
+  takeProfit: envNum('TAKE_PROFIT', 0.04),
+  stopLoss: envNum('STOP_LOSS', 0.015),
+  lookHours: Math.max(1, Math.floor(envNum('LOOK_HOURS', 12))),
+  maxHoldHours: envNum('MAX_HOLD_HOURS', 48),
+  minMom: envNum('MIN_MOM', 0.01),
+  orderSliceFrac: envNum('ORDER_SLICE_FRAC', 0.25),
+};
 
 const UNIVERSE = [
-  { symbol: 'BTC-PERP.HYPERLIQUID', coin: 'BTC', decimals: 5, minQty: 0.00001 },
-  { symbol: 'ETH-PERP.HYPERLIQUID', coin: 'ETH', decimals: 4, minQty: 0.0001 },
-  { symbol: 'SOL-PERP.HYPERLIQUID', coin: 'SOL', decimals: 2, minQty: 0.01 },
-  { symbol: 'XRP-PERP.HYPERLIQUID', coin: 'XRP', decimals: 0, minQty: 1 },
-  { symbol: 'DOGE-PERP.HYPERLIQUID', coin: 'DOGE', decimals: 0, minQty: 1 },
-  { symbol: 'ADA-PERP.HYPERLIQUID', coin: 'ADA', decimals: 0, minQty: 1 },
-  { symbol: 'NEAR-PERP.HYPERLIQUID', coin: 'NEAR', decimals: 1, minQty: 0.1 },
-  { symbol: 'UNI-PERP.HYPERLIQUID', coin: 'UNI', decimals: 1, minQty: 0.1 },
-  { symbol: 'HYPE-PERP.HYPERLIQUID', coin: 'HYPE', decimals: 2, minQty: 0.01 },
-  { symbol: 'ZEC-PERP.HYPERLIQUID', coin: 'ZEC', decimals: 2, minQty: 0.01 },
+  { symbol: 'BTC-PERP.HYPERLIQUID', coin: 'BTC', qtyDecimals: 5, minQty: 0.00001 },
+  { symbol: 'ETH-PERP.HYPERLIQUID', coin: 'ETH', qtyDecimals: 4, minQty: 0.0001 },
+  { symbol: 'SOL-PERP.HYPERLIQUID', coin: 'SOL', qtyDecimals: 2, minQty: 0.01 },
+  { symbol: 'XRP-PERP.HYPERLIQUID', coin: 'XRP', qtyDecimals: 0, minQty: 1 },
+  { symbol: 'DOGE-PERP.HYPERLIQUID', coin: 'DOGE', qtyDecimals: 0, minQty: 1 },
+  { symbol: 'ADA-PERP.HYPERLIQUID', coin: 'ADA', qtyDecimals: 0, minQty: 1 },
+  { symbol: 'NEAR-PERP.HYPERLIQUID', coin: 'NEAR', qtyDecimals: 1, minQty: 0.1 },
+  { symbol: 'UNI-PERP.HYPERLIQUID', coin: 'UNI', qtyDecimals: 1, minQty: 0.1 },
+  { symbol: 'HYPE-PERP.HYPERLIQUID', coin: 'HYPE', qtyDecimals: 2, minQty: 0.01 },
+  { symbol: 'ZEC-PERP.HYPERLIQUID', coin: 'ZEC', qtyDecimals: 2, minQty: 0.01 },
 ];
 
-const ASSET_CLASS = 'crypto';
-const TIME_IN_FORCE = 'gtc';
-const COMMIT8_RE = /^[0-9a-f]{8}$/i;
+const UNIVERSE_BY_SYMBOL = new Map(UNIVERSE.map((item) => [item.symbol, item]));
 
-const DEFAULT_API_URL = 'https://api.predicted.gg';
-const DEFAULT_HYPERLIQUID_URL = 'https://api.hyperliquid.xyz/info';
-const DEFAULT_POLL_SEC = 300;
-
-const GROSS_LEV = Number(process.env.GROSS_LEV) || 2.0;
-const TAKE_PROFIT = Number(process.env.TAKE_PROFIT) || 0.04;
-const STOP_LOSS = Number(process.env.STOP_LOSS) || 0.015;
-const LOOK_HOURS = Math.max(1, Math.floor(Number(process.env.LOOK_HOURS) || 12));
-const MAX_HOLD_HOURS = Number(process.env.MAX_HOLD_HOURS) || 48;
-const MIN_MOM = Number(process.env.MIN_MOM) || 0.01;
-const ORDER_SLICE_FRAC = Number(process.env.ORDER_SLICE_FRAC) || 0.25;
-
-const DATA_DIR = join(homedir(), '.hana', 'moneyhunter');
-const DEFAULT_STATE_PATH = join(DATA_DIR, 'predictedbot-reversal-state.json');
-const DEFAULT_ORDERS_LOG_PATH = join(DATA_DIR, 'predictedbot-reversal-orders.jsonl');
-const MAX_STORED_ORDERS = 500;
-const CANDLE_LOOKBACK_MS = 40 * 3600 * 1000;
-
-function requiredEnv(name) {
-  const val = process.env[name]?.trim();
-  if (!val) throw new Error(`Missing required environment variable: ${name}`);
-  return val;
+function log(level, message, extra) {
+  const ts = new Date().toISOString();
+  const suffix = extra !== undefined ? ` ${JSON.stringify(extra)}` : '';
+  const line = `[${ts}] [${level}] ${message}${suffix}`;
+  if (level === 'ERROR' || level === 'WARN') {
+    console.error(line);
+  } else {
+    console.log(line);
+  }
 }
 
-function resolvePaths() {
-  return {
-    statePath: process.env.STATE_PATH?.trim() || DEFAULT_STATE_PATH,
-    ordersLogPath: process.env.ORDERS_LOG?.trim() || DEFAULT_ORDERS_LOG_PATH,
-  };
+function validateConfig() {
+  if (!CONFIG.ctApiKey) {
+    throw new Error('CT_API_KEY environment variable is required');
+  }
+  if (!/^[0-9a-fA-F]{8}$/.test(CONFIG.raceCommit8)) {
+    throw new Error('RACE_COMMIT8 environment variable must be an 8-character hex string');
+  }
 }
 
-export function floorToDecimals(value, decimals) {
-  if (!Number.isFinite(value) || value <= 0) return 0;
+function loadState() {
+  const empty = { seq: 0, orders: [], legs: {}, lastEntryDay: null };
+  if (!existsSync(CONFIG.statePath)) return empty;
+  try {
+    const raw = readFileSync(CONFIG.statePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return {
+      seq: Number.isInteger(parsed?.seq) && parsed.seq >= 0 ? parsed.seq : 0,
+      orders: Array.isArray(parsed?.orders) ? parsed.orders : [],
+      legs: parsed?.legs && typeof parsed.legs === 'object' && !Array.isArray(parsed.legs) ? parsed.legs : {},
+      lastEntryDay: typeof parsed?.lastEntryDay === 'string' ? parsed.lastEntryDay : null,
+    };
+  } catch (err) {
+    log('WARN', `Failed to read state from ${CONFIG.statePath}, starting fresh`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return empty;
+  }
+}
+
+function saveState(state) {
+  mkdirSync(dirname(CONFIG.statePath), { recursive: true });
+  const tmpPath = `${CONFIG.statePath}.tmp.${process.pid}`;
+  writeFileSync(tmpPath, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  renameSync(tmpPath, CONFIG.statePath);
+}
+
+function appendOrderLog(record) {
+  try {
+    mkdirSync(dirname(CONFIG.ordersLogPath), { recursive: true });
+    appendFileSync(CONFIG.ordersLogPath, JSON.stringify(record) + '\n', 'utf8');
+  } catch (err) {
+    log('WARN', `Failed to append order log to ${CONFIG.ordersLogPath}`, {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+function nextClientOrderId(state) {
+  state.seq += 1;
+  saveState(state);
+  return `mf1.${CONFIG.raceCommit8}.${state.seq}`;
+}
+
+async function fetchJson(url, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    signal: AbortSignal.timeout(CONFIG.apiTimeoutMs),
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  return { ok: res.ok, status: res.status, data, text };
+}
+
+async function fetchHyperliquidMids() {
+  const res = await fetchJson(CONFIG.hyperliquidApiUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
+  });
+  if (!res.ok || !Array.isArray(res.data) || res.data.length < 2) {
+    throw new Error(`Hyperliquid metaAndAssetCtxs failed (${res.status}): ${res.text.slice(0, 300)}`);
+  }
+  const [meta, assetCtxs] = res.data;
+  const universe = Array.isArray(meta?.universe) ? meta.universe : [];
+  if (!Array.isArray(assetCtxs) || universe.length === 0) {
+    throw new Error('Hyperliquid metaAndAssetCtxs returned empty universe/ctxs');
+  }
+  const midsByCoin = new Map();
+  for (let i = 0; i < universe.length; i += 1) {
+    const coin = universe[i]?.name;
+    const mid = Number(assetCtxs[i]?.midPx);
+    if (coin && Number.isFinite(mid) && mid > 0) {
+      midsByCoin.set(coin, mid);
+    }
+  }
+  return midsByCoin;
+}
+
+async function fetchHyperliquidCandles(coin) {
+  const nowMs = Date.now();
+  const currentHourBoundary = Math.floor(nowMs / 3_600_000) * 3_600_000;
+  const startTime = nowMs - 40 * 3_600_000;
+
+  const res = await fetchJson(CONFIG.hyperliquidApiUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      type: 'candleSnapshot',
+      req: { coin, interval: '1h', startTime },
+    }),
+  });
+  if (!res.ok || !Array.isArray(res.data)) {
+    throw new Error(`candleSnapshot(${coin}) failed (${res.status}): ${res.text.slice(0, 200)}`);
+  }
+
+  return res.data
+    .map((bar) => ({ t: Number(bar?.t), c: Number(bar?.c) }))
+    .filter((bar) => Number.isFinite(bar.t) && bar.t < currentHourBoundary && Number.isFinite(bar.c) && bar.c > 0)
+    .sort((a, b) => a.t - b.t)
+    .map((bar) => bar.c);
+}
+
+async function predictedGet(path) {
+  const res = await fetchJson(`${CONFIG.predictedApiUrl}${path}`, {
+    method: 'GET',
+    headers: {
+      authorization: `Bearer ${CONFIG.ctApiKey}`,
+    },
+  });
+  if (!res.ok || res.data === null) {
+    throw new Error(`GET ${path} failed (${res.status}): ${res.text.slice(0, 300)}`);
+  }
+  return res.data;
+}
+
+async function fetchAccount() {
+  const data = await predictedGet('/v1/account');
+  const equity = Number(data?.equity);
+  if (!Number.isFinite(equity) || equity <= 0) {
+    throw new Error(`Invalid account equity: ${JSON.stringify(data).slice(0, 200)}`);
+  }
+  return { ...data, equity };
+}
+
+async function fetchPositions() {
+  const data = await predictedGet('/v1/positions');
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const bySymbol = new Map();
+  for (const item of items) {
+    if (item?.symbol) {
+      bySymbol.set(item.symbol, item);
+    }
+  }
+  return bySymbol;
+}
+
+async function postOrder(payload) {
+  return fetchJson(`${CONFIG.predictedApiUrl}/v1/orders`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${CONFIG.ctApiKey}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+function floorQty(rawQty, decimals) {
+  if (!Number.isFinite(rawQty) || rawQty <= 0) return 0;
   const factor = 10 ** decimals;
-  return Math.floor(value * factor + 1e-12) / factor;
+  const scaled = Number((rawQty * factor).toFixed(9));
+  return Math.floor(scaled) / factor;
 }
 
 function formatQty(qty, decimals) {
   return qty.toFixed(decimals);
 }
 
-function loadState(filePath) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const empty = { seq: 0, orders: [], legs: {}, lastEntryDay: null };
-  if (!existsSync(filePath)) return empty;
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
-    const legs = {};
-    if (parsed?.legs && typeof parsed.legs === 'object') {
-      for (const [symbol, leg] of Object.entries(parsed.legs)) {
-        if (!leg || typeof leg !== 'object') continue;
-        const dir = Number(leg.dir) === -1 ? -1 : 1;
-        const entryPx = Number(leg.entryPx);
-        const qty = String(leg.qty ?? '');
-        const openedAt = Number(leg.openedAt);
-        if (!Number.isFinite(entryPx) || entryPx <= 0 || !qty || !Number.isFinite(openedAt)) continue;
-        legs[symbol] = {
-          dir,
-          entryPx,
-          qty,
-          openedAt,
-          tp: Number.isFinite(Number(leg.tp)) ? Number(leg.tp) : TAKE_PROFIT,
-          sl: Number.isFinite(Number(leg.sl)) ? Number(leg.sl) : STOP_LOSS,
-        };
-      }
+async function computeEntrySignals(midsByCoin) {
+  const candidates = [];
+  let candleSuccessCount = 0;
+
+  for (const item of UNIVERSE) {
+    const px = midsByCoin.get(item.coin);
+    if (!Number.isFinite(px) || px <= 0) {
+      log('WARN', `Missing midPx for ${item.coin}, excluding from signal`);
+      continue;
     }
-    return {
-      seq: Number.isInteger(parsed?.seq) && parsed.seq >= 0 ? parsed.seq : 0,
-      orders: Array.isArray(parsed?.orders) ? parsed.orders.slice(-MAX_STORED_ORDERS) : [],
-      legs,
-      lastEntryDay: typeof parsed?.lastEntryDay === 'string' ? parsed.lastEntryDay : null,
-    };
-  } catch (err) {
-    console.error(`[${new Date().toISOString()}] failed to parse state file, starting empty: ${err.message}`);
-    return empty;
+
+    let closes;
+    try {
+      closes = await fetchHyperliquidCandles(item.coin);
+      candleSuccessCount += 1;
+    } catch (err) {
+      log('WARN', `Candle fetch failed for ${item.coin}, excluding from signal`, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+
+    if (closes.length < CONFIG.lookHours + 1) {
+      log('WARN', `Insufficient closed 1h candles for ${item.coin} (${closes.length}), excluding`);
+      continue;
+    }
+
+    const lastIdx = closes.length - 1;
+    const r = closes[lastIdx] / closes[lastIdx - CONFIG.lookHours] - 1;
+    if (!Number.isFinite(r)) {
+      log('WARN', `Non-finite return for ${item.coin}, excluding`);
+      continue;
+    }
+
+    candidates.push({ ...item, px, r });
   }
-}
 
-function saveState(filePath, state) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const payload = {
-    seq: state.seq,
-    orders: state.orders.slice(-MAX_STORED_ORDERS),
-    legs: state.legs,
-    lastEntryDay: state.lastEntryDay,
-  };
-  const tmpPath = `${filePath}.tmp.${process.pid}`;
-  writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-  renameSync(tmpPath, filePath);
-}
-
-function appendOrderLog(filePath, record) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  appendFileSync(filePath, JSON.stringify(record) + '\n', 'utf8');
-}
-
-function utcDayKey(ms) {
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
-async function apiJson(baseUrl, apiKey, path, init = {}) {
-  const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
-  const res = await fetch(url, {
-    ...init,
-    signal: AbortSignal.timeout(15_000),
-    headers: {
-      accept: 'application/json',
-      'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
-      ...(init.headers ?? {}),
-    },
-  });
-  const body = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 300)}`);
-  }
-  return JSON.parse(body);
-}
-
-async function hyperliquidInfo(baseUrl, payload) {
-  const res = await fetch(baseUrl, {
-    method: 'POST',
-    signal: AbortSignal.timeout(15_000),
-    headers: { accept: 'application/json', 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) throw new Error(`Hyperliquid HTTP ${res.status}`);
-  return res.json();
-}
-
-async function fetchMidPrices(baseUrl) {
-  const doc = await hyperliquidInfo(baseUrl, { type: 'metaAndAssetCtxs' });
-  const universe = doc?.[0]?.universe ?? [];
-  const ctxs = doc?.[1] ?? [];
-  const prices = new Map();
-  for (let i = 0; i < universe.length; i += 1) {
-    const coin = universe[i]?.name;
-    const mid = Number(ctxs[i]?.midPx);
-    if (coin && Number.isFinite(mid) && mid > 0) prices.set(coin, mid);
-  }
-  return prices;
-}
-
-async function fetchHourlyCloses(baseUrl, coin, nowMs) {
-  const startTime = nowMs - CANDLE_LOOKBACK_MS;
-  const candles = await hyperliquidInfo(baseUrl, {
-    type: 'candleSnapshot',
-    req: { coin, interval: '1h', startTime, endTime: nowMs },
-  });
-  if (!Array.isArray(candles)) return [];
-  const currentHourStart = Math.floor(nowMs / 3600000) * 3600000;
-  return candles
-    .filter((c) => Number(c?.t) < currentHourStart && Number.isFinite(Number(c?.c)))
-    .sort((a, b) => Number(a.t) - Number(b.t))
-    .map((c) => Number(c.c));
-}
-
-/**
- * Trailing LOOK_HOURS return per coin from hourly closes. Coins with too few
- * closes are left out rather than guessed at.
- */
-export function computeMomentum(closesByCoin) {
-  const scored = [];
-  for (const [coin, closes] of closesByCoin.entries()) {
-    if (closes.length < LOOK_HOURS + 1) continue;
-    const last = closes[closes.length - 1];
-    const base = closes[closes.length - 1 - LOOK_HOURS];
-    if (!(base > 0) || !(last > 0)) continue;
-    scored.push({ coin, r: last / base - 1 });
-  }
-  scored.sort((a, b) => b.r - a.r);
-  return scored;
-}
-
-/**
- * Pick the reversal pair: long the weakest, short the strongest, both only
- * when their momentum is large enough to matter.
- */
-export function pickReversalPair(scored) {
-  if (scored.length < 2) return [];
-  const top = scored[0];
-  const bottom = scored[scored.length - 1];
-  if (top.coin === bottom.coin) return [];
-  const picks = [];
-  if (Math.abs(bottom.r) >= MIN_MOM) picks.push({ coin: bottom.coin, dir: 1 });
-  if (Math.abs(top.r) >= MIN_MOM) picks.push({ coin: top.coin, dir: -1 });
-  return picks;
-}
-
-function specForCoin(coin) {
-  return UNIVERSE.find((u) => u.coin === coin) ?? null;
-}
-
-/**
- * Submit one market order slice. client_order_id carries the monotonic seq so
- * every accepted race order is tagged mf1.<commit8>.<n>.
- */
-async function submitSlice(ctx, { symbol, side, qty, positionEffect, reason, price }) {
-  ctx.state.seq += 1;
-  const clientOrderId = `mf1.${ctx.commit8}.${ctx.state.seq}`;
-  const payload = {
-    client_order_id: clientOrderId,
-    symbol,
-    asset_class: ASSET_CLASS,
-    side,
-    type: 'market',
-    qty,
-    time_in_force: TIME_IN_FORCE,
-  };
-  if (positionEffect) payload.position_effect = positionEffect;
-
-  saveState(ctx.statePath, ctx.state);
-
-  let response;
-  try {
-    response = await apiJson(ctx.baseUrl, ctx.apiKey, '/v1/orders', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  } catch (err) {
-    const record = {
-      ts: new Date().toISOString(),
-      client_order_id: clientOrderId,
-      symbol,
-      side,
-      qty,
-      position_effect: positionEffect ?? null,
-      price,
-      reason,
-      status: 'error',
-      error: err.message,
-    };
-    ctx.state.orders.push(record);
-    saveState(ctx.statePath, ctx.state);
-    appendOrderLog(ctx.ordersLogPath, record);
-    console.error(`[${record.ts}] ${side} ${qty} ${symbol} FAILED (${clientOrderId}): ${err.message}`);
+  if (candleSuccessCount === 0 || candidates.length === 0) {
+    log('WARN', 'All candle fetches failed or produced no valid candidates; skipping entry');
     return null;
   }
 
-  const order = response?.order ?? {};
-  const fillPrice = Number(order.avg_fill_price) || price;
+  candidates.sort((a, b) => b.r - a.r);
+
+  const legs = [];
+  const best = candidates[0];
+  const worst = candidates[candidates.length - 1];
+
+  // Momentum reversal: short the strongest 12h performer, long the weakest.
+  if (best && Math.abs(best.r) >= CONFIG.minMom) {
+    legs.push({ ...best, dir: -1 });
+  }
+  if (worst && worst.symbol !== best?.symbol && Math.abs(worst.r) >= CONFIG.minMom) {
+    legs.push({ ...worst, dir: 1 });
+  }
+
+  return legs;
+}
+
+async function submitOrderAndRecord(state, payload, meta = {}) {
+  const clientOrderId = nextClientOrderId(state);
+  const fullPayload = { ...payload, client_order_id: clientOrderId };
+  const ts = new Date().toISOString();
+
+  let res;
+  try {
+    res = await postOrder(fullPayload);
+  } catch (err) {
+    const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+    const record = {
+      ts,
+      client_order_id: clientOrderId,
+      symbol: payload.symbol,
+      side: payload.side,
+      qty: payload.qty,
+      position_effect: payload.position_effect ?? null,
+      status: 'error',
+      error: errMsg,
+      ...meta,
+    };
+    state.orders.push(record);
+    saveState(state);
+    appendOrderLog(record);
+    log('WARN', `Order request exception for ${payload.symbol}`, { clientOrderId, error: errMsg });
+    return { ok: false, order: null, record };
+  }
+
+  const order = res.data?.order ?? res.data;
+  const orderStatus = order?.status;
+  const isSuccess = res.ok && (orderStatus === 'accepted' || orderStatus === 'filled');
+
+  if (isSuccess) {
+    const record = {
+      ts,
+      client_order_id: clientOrderId,
+      symbol: payload.symbol,
+      side: payload.side,
+      qty: payload.qty,
+      position_effect: payload.position_effect ?? null,
+      status: orderStatus,
+      order_id: order?.id ?? null,
+      avg_fill_price: order?.avg_fill_price ?? null,
+      ...meta,
+    };
+    state.orders.push(record);
+    saveState(state);
+    appendOrderLog(record);
+    log('INFO', `Order ${orderStatus} for ${payload.symbol}`, {
+      clientOrderId,
+      side: payload.side,
+      qty: payload.qty,
+      orderId: record.order_id,
+    });
+    return { ok: true, order, record };
+  }
+
+  const errText = (res.text || `HTTP ${res.status}`).slice(0, 300);
   const record = {
-    ts: new Date().toISOString(),
+    ts,
     client_order_id: clientOrderId,
-    order_id: response?.receipt?.order_id ?? order.id ?? '',
-    symbol,
-    side,
-    qty,
-    filled_qty: order.filled_qty ?? null,
-    price: fillPrice,
-    position_effect: positionEffect ?? null,
-    reason,
-    status: order.status ?? 'accepted',
+    symbol: payload.symbol,
+    side: payload.side,
+    qty: payload.qty,
+    position_effect: payload.position_effect ?? null,
+    status: 'error',
+    error: errText,
+    ...meta,
   };
-  ctx.state.orders.push(record);
-  saveState(ctx.statePath, ctx.state);
-  appendOrderLog(ctx.ordersLogPath, record);
-  console.log(
-    `[${record.ts}] ${side.toUpperCase()} ${qty} ${symbol} reason=${reason} id=${clientOrderId} status=${record.status}`,
-  );
-  return record;
+  state.orders.push(record);
+  saveState(state);
+  appendOrderLog(record);
+  log('WARN', `Order rejected for ${payload.symbol} (${res.status})`, { clientOrderId, error: errText });
+  return { ok: false, order: null, record };
 }
 
-/**
- * Open one leg in <= ORDER_SLICE_FRAC (25%) equity slices, because predicted.gg
- * refuses a single order that opens more than a quarter of equity.
- */
-async function openLeg(ctx, equity, spec, dir, price, reason) {
-  const targetNotional = (equity * GROSS_LEV) / 2;
-  const maxSliceNotional = equity * ORDER_SLICE_FRAC;
-  const side = dir === 1 ? 'buy' : 'sell';
-  let remainingNotional = targetNotional;
-  let filledQty = 0;
+async function executeEntryLegs(state, targets, equity) {
+  if (!Array.isArray(targets) || targets.length === 0) return;
 
-  for (let i = 0; i < 20 && remainingNotional > 0; i += 1) {
-    const sliceNotional = Math.min(remainingNotional, maxSliceNotional);
-    const qtyRaw = floorToDecimals(sliceNotional / price, spec.decimals);
-    if (!(qtyRaw >= spec.minQty)) break;
-    const qty = formatQty(qtyRaw, spec.decimals);
-    const rec = await submitSlice(ctx, { symbol: spec.symbol, side, qty, reason, price });
-    if (!rec) break;
-    const got = Number(rec.filled_qty) || qtyRaw;
-    filledQty += got;
-    remainingNotional -= got * price;
-    if (!(rec.filled_qty)) break;
-  }
+  const legNotional = (equity * CONFIG.grossLev) / targets.length;
+  const maxSliceNotional = equity * CONFIG.orderSliceFrac;
+  const openedAt = Date.now();
 
-  if (!(filledQty > 0)) return null;
-  const qtyStr = formatQty(floorToDecimals(filledQty, spec.decimals), spec.decimals);
-  if (!(Number(qtyStr) >= spec.minQty)) return null;
-  return {
-    dir,
-    entryPx: price,
-    qty: qtyStr,
-    openedAt: Date.now(),
-    tp: TAKE_PROFIT,
-    sl: STOP_LOSS,
-  };
-}
+  for (const target of targets) {
+    const factor = 10 ** target.qtyDecimals;
+    let filledNotional = 0;
+    let filledUnits = 0;
+    let notionalSum = 0;
 
-/**
- * Close an existing position with position_effect=close and the held quantity
- * read back from /v1/positions where available.
- */
-async function closeLeg(ctx, symbol, leg, heldQty, price, reason) {
-  const side = leg.dir === 1 ? 'sell' : 'buy';
-  const qty = heldQty && Number(heldQty) > 0 ? String(heldQty) : String(leg.qty);
-  const rec = await submitSlice(ctx, {
-    symbol,
-    side,
-    qty,
-    positionEffect: 'close',
-    reason,
-    price,
-  });
-  return Boolean(rec);
-}
+    while (filledNotional < legNotional) {
+      const remaining = legNotional - filledNotional;
+      const sliceNotional = Math.min(remaining, maxSliceNotional);
+      const qtyNum = floorQty(sliceNotional / target.px, target.qtyDecimals);
+      if (qtyNum <= 0 || qtyNum < target.minQty) break;
 
-function bracketExitReason(leg, price, nowMs) {
-  const move = leg.dir === 1 ? price / leg.entryPx - 1 : leg.entryPx / price - 1;
-  if (move >= leg.tp) return 'take_profit';
-  if (move <= -leg.sl) return 'stop_loss';
-  if (nowMs - leg.openedAt >= MAX_HOLD_HOURS * 3600000) return 'max_hold';
-  return null;
-}
+      const qtyStr = formatQty(qtyNum, target.qtyDecimals);
+      const side = target.dir === 1 ? 'buy' : 'sell';
 
-function positionQtyMap(posList) {
-  const map = new Map();
-  for (const p of posList?.items ?? []) {
-    const qty = Number(p?.qty ?? 0);
-    if (!Number.isFinite(qty) || qty === 0) continue;
-    // Shorts come back negative; the close order needs the absolute size.
-    map.set(String(p.symbol), String(Math.abs(qty)));
-  }
-  return map;
-}
+      const result = await submitOrderAndRecord(
+        state,
+        {
+          symbol: target.symbol,
+          asset_class: 'crypto',
+          side,
+          type: 'market',
+          qty: qtyStr,
+          time_in_force: 'gtc',
+        },
+        { action: 'entry', dir: target.dir, signal_r: target.r, ref_px: target.px },
+      );
 
-async function step(ctx) {
-  const nowMs = Date.now();
-  const [account, posList, midPrices] = await Promise.all([
-    apiJson(ctx.baseUrl, ctx.apiKey, '/v1/account'),
-    apiJson(ctx.baseUrl, ctx.apiKey, '/v1/positions'),
-    fetchMidPrices(ctx.hlUrl),
-  ]);
+      if (!result.ok) {
+        break;
+      }
 
-  const equity = Number(account?.equity ?? 0);
-  if (!Number.isFinite(equity) || equity <= 0) {
-    throw new Error(`Invalid account equity: ${account?.equity}`);
-  }
-  const held = positionQtyMap(posList);
+      const avgFillPx = Number(result.order?.avg_fill_price);
+      const fillPx = Number.isFinite(avgFillPx) && avgFillPx > 0 ? avgFillPx : target.px;
+      // A market order over the volume cap is worked for what it can fill and the
+      // rest cancelled, so count the actual filled_qty when the venue reports it.
+      const reportedFill = Number(result.order?.filled_qty);
+      const gotQty = Number.isFinite(reportedFill) && reportedFill > 0 ? reportedFill : qtyNum;
+      filledUnits += Math.round(gotQty * factor);
+      notionalSum += gotQty * fillPx;
+      filledNotional += gotQty * target.px;
+      if (!(reportedFill > 0)) break;
+    }
 
-  // Drop legs the venue no longer reports as open (filled bracket, manual close).
-  for (const symbol of Object.keys(ctx.state.legs)) {
-    if (!held.has(symbol)) {
-      delete ctx.state.legs[symbol];
+    if (filledUnits > 0) {
+      const totalQty = filledUnits / factor;
+      const entryPx = notionalSum / totalQty;
+      state.legs[target.symbol] = {
+        dir: target.dir,
+        entryPx,
+        qty: formatQty(totalQty, target.qtyDecimals),
+        openedAt,
+        tp: CONFIG.takeProfit,
+        sl: CONFIG.stopLoss,
+      };
+      saveState(state);
+      log('INFO', `Recorded leg ${target.symbol}`, state.legs[target.symbol]);
     }
   }
-  saveState(ctx.statePath, ctx.state);
+}
 
-  // 1) Bracket exits first, whatever the hour.
-  for (const [symbol, leg] of Object.entries(ctx.state.legs)) {
-    const spec = UNIVERSE.find((u) => u.symbol === symbol);
-    if (!spec) continue;
-    const px = midPrices.get(spec.coin);
-    if (!px) continue;
-    const reason = bracketExitReason(leg, px, nowMs);
-    if (!reason) continue;
-    const ok = await closeLeg(ctx, symbol, leg, held.get(symbol), px, reason);
-    if (ok) {
-      delete ctx.state.legs[symbol];
-      saveState(ctx.statePath, ctx.state);
+function absQtyString(posQty, fallbackQty) {
+  if (posQty === undefined || posQty === null) return fallbackQty;
+  const raw = String(posQty).trim();
+  const abs = raw.startsWith('-') ? raw.slice(1) : raw;
+  const num = Number(abs);
+  return Number.isFinite(num) && num > 0 ? abs : fallbackQty;
+}
+
+async function processBracketExits(state, midsByCoin, positionsBySymbol) {
+  const entries = Object.entries(state.legs);
+  if (entries.length === 0) return;
+
+  for (const [symbol, leg] of entries) {
+    if (positionsBySymbol !== null) {
+      const pos = positionsBySymbol.get(symbol);
+      const posQtyNum = pos ? Math.abs(Number(pos.qty)) : 0;
+      if (!pos || !Number.isFinite(posQtyNum) || posQtyNum <= 0) {
+        delete state.legs[symbol];
+        saveState(state);
+        log('INFO', `Removed stale leg ${symbol} not present in /v1/positions`);
+        continue;
+      }
+    }
+
+    const item = UNIVERSE_BY_SYMBOL.get(symbol);
+    const px = item ? midsByCoin.get(item.coin) : undefined;
+    const nowMs = Date.now();
+    const heldHours = (nowMs - leg.openedAt) / 3_600_000;
+    const timeExit = heldHours >= CONFIG.maxHoldHours;
+
+    let ret = null;
+    if (Number.isFinite(px) && px > 0 && Number.isFinite(leg.entryPx) && leg.entryPx > 0) {
+      ret = leg.dir === 1 ? px / leg.entryPx - 1 : leg.entryPx / px - 1;
+    }
+
+    const tpExit = ret !== null && ret >= leg.tp;
+    const slExit = ret !== null && ret <= -leg.sl;
+
+    if (!tpExit && !slExit && !timeExit) continue;
+
+    const reason = tpExit ? 'take_profit' : slExit ? 'stop_loss' : 'max_hold';
+    const closeSide = leg.dir === 1 ? 'sell' : 'buy';
+    const pos = positionsBySymbol ? positionsBySymbol.get(symbol) : null;
+    const closeQty = absQtyString(pos?.qty, leg.qty);
+
+    const result = await submitOrderAndRecord(
+      state,
+      {
+        symbol,
+        asset_class: 'crypto',
+        side: closeSide,
+        type: 'market',
+        qty: closeQty,
+        time_in_force: 'gtc',
+        position_effect: 'close',
+      },
+      {
+        action: 'exit',
+        reason,
+        dir: leg.dir,
+        px: px ?? null,
+        entryPx: leg.entryPx,
+        ret,
+        heldHours,
+      },
+    );
+
+    if (result.ok) {
+      delete state.legs[symbol];
+      saveState(state);
+      log('INFO', `Closed leg ${symbol} (${reason})`, { closeQty, ret, heldHours });
+    } else {
+      log('WARN', `Close order failed for ${symbol}, keeping leg for next cycle retry`);
     }
   }
+}
 
-  // 2) Entry only in the UTC 00:00 window, and only when flat.
-  const dayKey = utcDayKey(nowMs);
-  if (new Date(nowMs).getUTCHours() !== 0) return;
-  if (Object.keys(ctx.state.legs).length > 0) return;
-  if (ctx.state.lastEntryDay === dayKey) return;
-
-  const closesByCoin = new Map();
-  for (const spec of UNIVERSE) {
-    try {
-      const closes = await fetchHourlyCloses(ctx.hlUrl, spec.coin, nowMs);
-      if (closes.length) closesByCoin.set(spec.coin, closes);
-    } catch (err) {
-      console.warn(`[${new Date().toISOString()}] ${spec.coin} candles unavailable: ${err.message}`);
-    }
-  }
-
-  const picks = pickReversalPair(computeMomentum(closesByCoin));
-  if (picks.length === 0) {
-    console.log(`[${new Date().toISOString()}] no reversal pair met MIN_MOM=${MIN_MOM}`);
-    ctx.state.lastEntryDay = dayKey;
-    saveState(ctx.statePath, ctx.state);
+async function runCycle(state) {
+  let midsByCoin;
+  try {
+    midsByCoin = await fetchHyperliquidMids();
+  } catch (err) {
+    log('ERROR', 'Failed to fetch Hyperliquid mids; skipping cycle', {
+      error: err instanceof Error ? err.message : String(err),
+    });
     return;
   }
 
-  for (const pick of picks) {
-    const spec = specForCoin(pick.coin);
-    if (!spec) continue;
-    const px = midPrices.get(spec.coin);
-    if (!px) continue;
-    const leg = await openLeg(ctx, equity, spec, pick.dir, px, pick.dir === 1 ? 'reversal_weak_long' : 'reversal_strong_short');
-    if (leg) ctx.state.legs[spec.symbol] = leg;
+  let positionsBySymbol = null;
+  try {
+    positionsBySymbol = await fetchPositions();
+  } catch (err) {
+    log('WARN', 'Failed to fetch /v1/positions', {
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
-  ctx.state.lastEntryDay = dayKey;
-  saveState(ctx.statePath, ctx.state);
+
+  await processBracketExits(state, midsByCoin, positionsBySymbol);
+
+  const now = new Date();
+  const utcHour = now.getUTCHours();
+  const today = now.toISOString().slice(0, 10);
+
+  if (utcHour !== 0) return;
+  if (Object.keys(state.legs).length > 0) return;
+  if (state.lastEntryDay === today) return;
+
+  if (positionsBySymbol === null) {
+    log('WARN', 'Skipping entry because /v1/positions could not be verified');
+    return;
+  }
+
+  for (const item of UNIVERSE) {
+    const pos = positionsBySymbol.get(item.symbol);
+    const qtyNum = pos ? Math.abs(Number(pos.qty)) : 0;
+    if (Number.isFinite(qtyNum) && qtyNum > 0) {
+      log('WARN', `Existing open position for ${item.symbol} found on exchange; skipping entry`);
+      return;
+    }
+  }
+
+  const targets = await computeEntrySignals(midsByCoin);
+  if (targets === null) return;
+
+  if (targets.length === 0) {
+    log('INFO', 'No candidate met MIN_MOM threshold in UTC 00 window');
+    return;
+  }
+
+  let account;
+  try {
+    account = await fetchAccount();
+  } catch (err) {
+    log('ERROR', 'Failed to fetch /v1/account; skipping entry', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return;
+  }
+
+  await executeEntryLegs(state, targets, account.equity);
+
+  if (Object.keys(state.legs).length > 0) {
+    state.lastEntryDay = today;
+    saveState(state);
+  }
 }
 
 async function main() {
-  const baseUrl = process.env.PREDICTED_API_URL?.trim() || DEFAULT_API_URL;
-  const hlUrl = process.env.HYPERLIQUID_API_URL?.trim() || DEFAULT_HYPERLIQUID_URL;
-  const apiKey = requiredEnv('CT_API_KEY');
-  const commit8 = requiredEnv('RACE_COMMIT8').toLowerCase();
-  if (!COMMIT8_RE.test(commit8)) {
-    throw new Error('RACE_COMMIT8 must be exactly 8 hex characters');
-  }
-  const pollSec = Math.max(30, Number(process.env.POLL_INTERVAL_SEC) || DEFAULT_POLL_SEC);
-  const runOnce = process.env.ONCE === '1';
-  const { statePath, ordersLogPath } = resolvePaths();
-  const state = loadState(statePath);
-
-  const ctx = {
-    baseUrl,
-    hlUrl,
-    apiKey,
-    commit8,
-    statePath,
-    ordersLogPath,
-    state,
-  };
-
-  console.log(
-    `Starting calm-tide-reversal v4 (perp=${UNIVERSE.length} symbols, gross=${GROSS_LEV}x, tp=${TAKE_PROFIT}, sl=${STOP_LOSS}, look=${LOOK_HOURS}h, maxHold=${MAX_HOLD_HOURS}h, commit8=${commit8}, seq=${state.seq}, once=${runOnce})`,
-  );
+  validateConfig();
+  const state = loadState();
 
   let stopping = false;
-  const onStop = () => {
+  let sleepResolve = null;
+
+  function requestStop(signal) {
+    if (stopping) return;
     stopping = true;
-  };
-  process.on('SIGINT', onStop);
-  process.on('SIGTERM', onStop);
-
-  while (!stopping) {
-    try {
-      await step(ctx);
-    } catch (err) {
-      console.error(`[${new Date().toISOString()}] cycle error: ${err.message}`);
+    log('INFO', `Received ${signal}, finishing current cycle before exit`);
+    if (sleepResolve) {
+      sleepResolve();
+      sleepResolve = null;
     }
-    if (runOnce || stopping) break;
-    await new Promise((r) => setTimeout(r, pollSec * 1000));
   }
-}
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    console.error(err.message);
-    process.exit(1);
+  process.on('SIGINT', () => requestStop('SIGINT'));
+  process.on('SIGTERM', () => requestStop('SIGTERM'));
+
+  log('INFO', 'Starting calm-tide-reversal v4 bot', {
+    pollIntervalSec: CONFIG.pollIntervalSec,
+    grossLev: CONFIG.grossLev,
+    takeProfit: CONFIG.takeProfit,
+    stopLoss: CONFIG.stopLoss,
+    lookHours: CONFIG.lookHours,
+    maxHoldHours: CONFIG.maxHoldHours,
+    minMom: CONFIG.minMom,
+    orderSliceFrac: CONFIG.orderSliceFrac,
+    once: CONFIG.once,
   });
+
+  do {
+    try {
+      await runCycle(state);
+    } catch (err) {
+      log('ERROR', 'Unhandled error in cycle', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    if (CONFIG.once || stopping) break;
+
+    await new Promise((resolveSleep) => {
+      const timer = setTimeout(() => {
+        sleepResolve = null;
+        resolveSleep();
+      }, CONFIG.pollIntervalSec * 1000);
+      sleepResolve = () => {
+        clearTimeout(timer);
+        resolveSleep();
+      };
+    });
+  } while (!stopping);
+
+  log('INFO', 'Bot stopped cleanly');
 }
 
-
+main().catch((err) => {
+  log('ERROR', 'Fatal startup error', {
+    error: err instanceof Error ? err.message : String(err),
+  });
+  process.exit(1);
+});
