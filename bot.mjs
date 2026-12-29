@@ -1,13 +1,22 @@
-// Live spot crypto trading bot for predicted-crypto-week-02 (Node 22+, stdlib only).
-// Optimizes MPPM(gamma=10) via low-volatility trend following, strict 15% total / 5% per-symbol
-// exposure caps, 1-hour crash protection, and 12-sample warm-up persistence.
+// Live spot crypto trading bot v2 for predicted-crypto-week-02 (Node 22+, stdlib only).
+// Optimizes MPPM(gamma=10) via low-volatility trend + momentum ranking, 30% total / 10% per-symbol
+// exposure caps, -2% avg_cost stop-loss, and 12-sample warm-up persistence.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const SYMBOLS = ['BTC-USD', 'ETH-USD', 'SOL-USD'];
+const SYMBOLS = [
+  'BTC-USD',
+  'ETH-USD',
+  'SOL-USD',
+  'ZEC-USD',
+  'HYPE-USD',
+  'XRP-USD',
+  'DOGE-USD',
+  'LINK-USD',
+];
 const ASSET_CLASS = 'crypto';
 const TIME_IN_FORCE = 'gtc';
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
@@ -19,29 +28,33 @@ const WARMUP_SAMPLES = 12;
 const STAT_WINDOW = 48;
 const FAST_WINDOW = 8;
 const SLOW_WINDOW = 24;
+const MOM_LOOKBACK = 24;
 const HISTORY_LIMIT = 72;
 
-const CRASH_LOOKBACK_MS = 60 * 60 * 1000;
-const CRASH_DROP_THRESHOLD = -0.03;
+const TREND_ENTRY_MIN = 0.0005;
+const MOM24_ENTRY_MIN = 0.003;
+const VOL_ENTRY_MAX = 0.003;
+const STOP_LOSS_DROP = -0.02;
 
-const MAX_TOTAL_EXPOSURE_FRAC = 0.15;
-const MAX_SYMBOL_EXPOSURE_FRAC = 0.05;
-const MIN_DELTA_FRAC = 0.01;
-
-const TREND_BUY_THRESHOLD = 0.0025;
-const TREND_SELL_THRESHOLD = 0.0015;
-const VOL_ENTRY_MAX = 0.0035;
-const VOL_EXIT_MAX = 0.005;
+const MAX_TOTAL_EXPOSURE_FRAC = 0.30;
+const MAX_SYMBOL_EXPOSURE_FRAC = 0.10;
+const MIN_DELTA_FRAC = 0.005;
 
 const MAX_STORED_ORDERS = 500;
 const DATA_DIR = join(homedir(), '.hana', 'moneyhunter');
-const STATE_PATH = join(DATA_DIR, 'predictedbot-state.json');
-const ORDERS_LOG_PATH = join(DATA_DIR, 'predictedbot-orders.jsonl');
+const DEFAULT_STATE_PATH = join(DATA_DIR, 'predictedbot-state.json');
+const DEFAULT_ORDERS_LOG_PATH = join(DATA_DIR, 'predictedbot-orders.jsonl');
 
 function requiredEnv(name) {
   const val = process.env[name]?.trim();
   if (!val) throw new Error(`Missing required environment variable: ${name}`);
   return val;
+}
+
+function resolvePaths() {
+  const statePath = process.env.BOT_STATE_PATH?.trim() || DEFAULT_STATE_PATH;
+  const ordersLogPath = process.env.BOT_ORDERS_LOG?.trim() || DEFAULT_ORDERS_LOG_PATH;
+  return { statePath, ordersLogPath };
 }
 
 function mean(xs) {
@@ -59,6 +72,11 @@ function stdDev(xs) {
     sq += d * d;
   }
   return Math.sqrt(sq / xs.length);
+}
+
+function formatQty(qty) {
+  if (!Number.isFinite(qty) || qty <= 0) return '0';
+  return qty.toFixed(8).replace(/\.?0+$/, '') || '0';
 }
 
 function loadState(filePath) {
@@ -108,7 +126,7 @@ async function apiJson(baseUrl, apiKey, path, init = {}) {
   const url = `${baseUrl.replace(/\/+$/, '')}${path}`;
   const res = await fetch(url, {
     ...init,
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(15_000),
     headers: {
       accept: 'application/json',
       'content-type': 'application/json',
@@ -150,9 +168,9 @@ async function fetchKrakenMidPrices(symbols) {
   return prices;
 }
 
-function evaluateSymbol(samples, now) {
+function computeSignals(samples) {
   if (samples.length < WARMUP_SAMPLES) {
-    return { action: 'HOLD', reason: `warmup(${samples.length}/${WARMUP_SAMPLES})` };
+    return { ready: false, reason: `warmup(${samples.length}/${WARMUP_SAMPLES})` };
   }
 
   const statSlice = samples.slice(-STAT_WINDOW);
@@ -161,10 +179,11 @@ function evaluateSymbol(samples, now) {
 
   const fast = mean(prices.slice(-FAST_WINDOW));
   const slow = mean(prices.slice(-Math.min(SLOW_WINDOW, prices.length)));
-  const prevFast = prices.length > FAST_WINDOW
-    ? mean(prices.slice(-(FAST_WINDOW + 1), -1))
-    : fast;
   const trend = (fast - slow) / slow;
+
+  const momIndex = Math.max(0, prices.length - 1 - MOM_LOOKBACK);
+  const momBase = prices[momIndex];
+  const mom24 = momBase > 0 ? (currentPrice - momBase) / momBase : 0;
 
   const returns = [];
   for (let i = 1; i < prices.length; i += 1) {
@@ -172,43 +191,68 @@ function evaluateSymbol(samples, now) {
   }
   const vol = stdDev(returns);
 
-  const recent1h = samples.filter((s) => now - s.t <= CRASH_LOOKBACK_MS);
-  if (recent1h.length >= 2) {
-    let peak1h = 0;
-    for (const s of recent1h) {
-      if (s.p > peak1h) peak1h = s.p;
-    }
-    if (peak1h > 0) {
-      const drop1h = (currentPrice - peak1h) / peak1h;
-      if (drop1h <= CRASH_DROP_THRESHOLD) {
-        return { action: 'SELL', reason: 'crash_1h', trend, vol, drop1h };
-      }
-    }
-  }
-
-  if (vol > VOL_EXIT_MAX) {
-    return { action: 'SELL', reason: 'high_volatility', trend, vol };
-  }
-
-  if (trend < -TREND_SELL_THRESHOLD) {
-    return { action: 'SELL', reason: 'negative_trend', trend, vol };
-  }
-
-  if (trend > TREND_BUY_THRESHOLD && currentPrice >= fast && fast > prevFast && vol <= VOL_ENTRY_MAX) {
-    return { action: 'BUY', reason: 'confirmed_uptrend', trend, vol };
-  }
-
-  return { action: 'HOLD', reason: 'neutral', trend, vol };
+  const qualified = trend > TREND_ENTRY_MIN && mom24 > MOM24_ENTRY_MIN && vol < VOL_ENTRY_MAX;
+  return {
+    ready: true,
+    price: currentPrice,
+    fast,
+    slow,
+    trend,
+    mom24,
+    vol,
+    qualified,
+  };
 }
 
-async function submitOrder(ctx, orderRequest, evalResult, price) {
+function allocateTargets(signalsBySymbol, positions) {
+  const targets = new Map();
+  const candidates = [];
+
+  for (const [symbol, sig] of signalsBySymbol.entries()) {
+    if (!sig.ready) continue;
+
+    const pos = positions.get(symbol);
+    const hasPos = pos && pos.qty > 0;
+    const avgCost = pos?.avgCost ?? 0;
+    if (hasPos && Number.isFinite(avgCost) && avgCost > 0) {
+      const pnl = (sig.price - avgCost) / avgCost;
+      if (pnl <= STOP_LOSS_DROP) {
+        targets.set(symbol, { weight: 0, reason: 'stop_loss', sig });
+        continue;
+      }
+    }
+
+    if (sig.qualified) {
+      candidates.push({ symbol, sig });
+    } else {
+      targets.set(symbol, { weight: 0, reason: 'disqualified', sig });
+    }
+  }
+
+  candidates.sort((a, b) => b.sig.mom24 - a.sig.mom24);
+
+  let remainingCap = MAX_TOTAL_EXPOSURE_FRAC;
+  for (const item of candidates) {
+    if (remainingCap > 1e-9) {
+      const weight = Math.min(MAX_SYMBOL_EXPOSURE_FRAC, remainingCap);
+      targets.set(item.symbol, { weight, reason: 'qualified_top_mom24', sig: item.sig });
+      remainingCap -= weight;
+    } else {
+      targets.set(item.symbol, { weight: 0, reason: 'cap_limit', sig: item.sig });
+    }
+  }
+
+  return targets;
+}
+
+async function submitOrder(ctx, orderRequest, reason, price) {
   ctx.state.seq += 1;
   const clientOrderId = `mf1.${ctx.commit8}.${ctx.state.seq}`;
   const payload = {
     client_order_id: clientOrderId,
     ...orderRequest,
   };
-  saveState(STATE_PATH, ctx.state);
+  saveState(ctx.statePath, ctx.state);
 
   let response;
   try {
@@ -227,13 +271,13 @@ async function submitOrder(ctx, orderRequest, evalResult, price) {
       qty: payload.qty ?? null,
       notional: payload.notional ?? null,
       price,
-      reason: evalResult.reason,
+      reason,
       status: 'error',
       error: err.message,
     };
     ctx.state.orders.push(errRecord);
-    saveState(STATE_PATH, ctx.state);
-    appendOrderLog(ORDERS_LOG_PATH, errRecord);
+    saveState(ctx.statePath, ctx.state);
+    appendOrderLog(ctx.ordersLogPath, errRecord);
     return false;
   }
 
@@ -251,18 +295,18 @@ async function submitOrder(ctx, orderRequest, evalResult, price) {
     notional: payload.notional ?? null,
     filled_qty: filledQty,
     price,
-    reason: evalResult.reason,
+    reason,
     status: orderStatus,
     order: response?.order ?? null,
     receipt: response?.receipt ?? null,
   };
   ctx.state.orders.push(record);
-  saveState(STATE_PATH, ctx.state);
-  appendOrderLog(ORDERS_LOG_PATH, record);
+  saveState(ctx.statePath, ctx.state);
+  appendOrderLog(ctx.ordersLogPath, record);
 
   const sizeDesc = payload.notional ? `$${payload.notional}` : payload.qty;
   console.log(
-    `[${record.ts}] ${payload.side.toUpperCase()} ${sizeDesc} ${payload.symbol} reason=${evalResult.reason} id=${clientOrderId} order=${orderId} status=${orderStatus}`,
+    `[${record.ts}] ${payload.side.toUpperCase()} ${sizeDesc} ${payload.symbol} reason=${reason} id=${clientOrderId} order=${orderId} status=${orderStatus}`,
   );
   return true;
 }
@@ -284,12 +328,13 @@ async function step(ctx) {
     positions.set(String(p.symbol), {
       qty: Number(p.qty ?? 0),
       qtyText: String(p.qty ?? '0'),
+      avgCost: Number(p.avg_cost ?? 0),
       marketValue: Math.abs(Number(p.market_value ?? 0)),
     });
   }
 
   const now = Date.now();
-  const evaluations = new Map();
+  const signalsBySymbol = new Map();
 
   for (const symbol of SYMBOLS) {
     const price = prices.get(symbol);
@@ -303,10 +348,12 @@ async function step(ctx) {
       list.splice(0, list.length - HISTORY_LIMIT);
     }
     ctx.state.history[symbol] = list;
-    evaluations.set(symbol, { price, evalResult: evaluateSymbol(list, now) });
+    signalsBySymbol.set(symbol, computeSignals(list));
   }
 
-  saveState(STATE_PATH, ctx.state);
+  saveState(ctx.statePath, ctx.state);
+
+  const targets = allocateTargets(signalsBySymbol, positions);
 
   let totalExposure = 0;
   for (const [sym, pos] of positions.entries()) {
@@ -320,65 +367,84 @@ async function step(ctx) {
 
   const minDelta = equity * MIN_DELTA_FRAC;
   const maxTotalExposure = equity * MAX_TOTAL_EXPOSURE_FRAC;
-  const maxSymbolExposure = equity * MAX_SYMBOL_EXPOSURE_FRAC;
+  const sells = [];
+  const buys = [];
 
-  // Execute exits before entries so freed exposure is available within the 15% cap.
-  for (const symbol of SYMBOLS) {
-    const item = evaluations.get(symbol);
-    if (!item || item.evalResult.action !== 'SELL') continue;
+  for (const [symbol, target] of targets.entries()) {
+    const price = target.sig.price;
+    const pos = positions.get(symbol);
+    const hasQty = pos && pos.qty > 0;
+    const currentValue = hasQty
+      ? pos.qty * price
+      : pos && Number.isFinite(pos.marketValue) && pos.marketValue > 0
+        ? pos.marketValue
+        : 0;
+    const targetValue = target.weight * equity;
+    const delta = targetValue - currentValue;
 
-    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
-    if (!(pos.qty > 0)) continue;
+    if (Math.abs(delta) < minDelta) continue;
 
-    const currentValue = pos.qty * item.price;
-    if (currentValue < minDelta) continue;
-
-    const sellQty = Number(pos.qtyText) > 0 ? pos.qtyText : String(pos.qty);
-    const ok = await submitOrder(
-      ctx,
-      {
+    if (delta < 0) {
+      if (!hasQty) continue;
+      const sellQty = target.weight === 0
+        ? Number(pos.qtyText) > 0 ? pos.qtyText : String(pos.qty)
+        : formatQty(Math.min(pos.qty, Math.abs(delta) / price));
+      if (Number(sellQty) <= 0) continue;
+      const freedValue = target.weight === 0 ? currentValue : Math.min(currentValue, Math.abs(delta));
+      sells.push({ symbol, sellQty, freedValue, reason: target.reason, price });
+    } else {
+      buys.push({
         symbol,
-        asset_class: ASSET_CLASS,
-        side: 'sell',
-        type: 'market',
-        qty: sellQty,
-        time_in_force: TIME_IN_FORCE,
-      },
-      item.evalResult,
-      item.price,
-    );
-    if (ok) {
-      totalExposure = Math.max(0, totalExposure - currentValue);
+        delta,
+        mom24: target.sig.mom24,
+        reason: target.reason,
+        price,
+      });
     }
   }
 
-  for (const symbol of SYMBOLS) {
-    const item = evaluations.get(symbol);
-    if (!item || item.evalResult.action !== 'BUY') continue;
+  buys.sort((a, b) => b.mom24 - a.mom24);
 
-    const pos = positions.get(symbol) ?? { qty: 0, qtyText: '0' };
-    const currentValue = pos.qty * item.price;
-    const remainingPortfolioBudget = Math.max(0, maxTotalExposure - totalExposure);
-    const targetNotional = Math.min(maxSymbolExposure, currentValue + remainingPortfolioBudget);
-    const deltaNotional = targetNotional - currentValue;
+  // Execute sells before buys so freed exposure is available within the 30% cap.
+  for (const item of sells) {
+    const ok = await submitOrder(
+      ctx,
+      {
+        symbol: item.symbol,
+        asset_class: ASSET_CLASS,
+        side: 'sell',
+        type: 'market',
+        qty: item.sellQty,
+        time_in_force: TIME_IN_FORCE,
+      },
+      item.reason,
+      item.price,
+    );
+    if (ok) {
+      totalExposure = Math.max(0, totalExposure - item.freedValue);
+    }
+  }
 
-    if (deltaNotional < minDelta) continue;
+  for (const item of buys) {
+    const remainingBudget = Math.max(0, maxTotalExposure - totalExposure);
+    const buyNotional = Math.min(item.delta, remainingBudget);
+    if (buyNotional < minDelta) continue;
 
     const ok = await submitOrder(
       ctx,
       {
-        symbol,
+        symbol: item.symbol,
         asset_class: ASSET_CLASS,
         side: 'buy',
         type: 'market',
-        notional: deltaNotional.toFixed(2),
+        notional: buyNotional.toFixed(2),
         time_in_force: TIME_IN_FORCE,
       },
-      item.evalResult,
+      item.reason,
       item.price,
     );
     if (ok) {
-      totalExposure += deltaNotional;
+      totalExposure += buyNotional;
     }
   }
 }
@@ -393,17 +459,20 @@ async function main() {
 
   const pollSec = Math.max(10, Number(process.env.POLL_INTERVAL_SEC) || DEFAULT_POLL_SEC);
   const runOnce = process.env.ONCE === '1';
-  const state = loadState(STATE_PATH);
+  const { statePath, ordersLogPath } = resolvePaths();
+  const state = loadState(statePath);
 
   const ctx = {
     baseUrl,
     apiKey,
     commit8,
+    statePath,
+    ordersLogPath,
     state,
   };
 
   console.log(
-    `Starting calm-tide-crypto bot (api=${baseUrl}, symbols=${SYMBOLS.join(',')}, commit8=${commit8}, seq=${state.seq}, once=${runOnce})`,
+    `Starting calm-tide-crypto bot v2 (api=${baseUrl}, symbols=${SYMBOLS.join(',')}, commit8=${commit8}, seq=${state.seq}, once=${runOnce})`,
   );
 
   let stopping = false;
