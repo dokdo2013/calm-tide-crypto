@@ -31,9 +31,9 @@ const SLOW_WINDOW = 24;
 const MOM_LOOKBACK = 24;
 const HISTORY_LIMIT = 72;
 
-const TREND_ENTRY_MIN = 0.0005;
-const MOM24_ENTRY_MIN = 0.003;
-const VOL_ENTRY_MAX = 0.003;
+const TREND_ENTRY_MIN = -0.0002;
+const VOL_ENTRY_MAX = 0.006;
+const TOP_RANK_COUNT = 3;
 const STOP_LOSS_DROP = -0.02;
 
 const MAX_TOTAL_EXPOSURE_FRAC = 0.30;
@@ -191,7 +191,7 @@ function computeSignals(samples) {
   }
   const vol = stdDev(returns);
 
-  const qualified = trend > TREND_ENTRY_MIN && mom24 > MOM24_ENTRY_MIN && vol < VOL_ENTRY_MAX;
+  const eligible = trend > TREND_ENTRY_MIN && vol < VOL_ENTRY_MAX;
   return {
     ready: true,
     price: currentPrice,
@@ -200,7 +200,7 @@ function computeSignals(samples) {
     trend,
     mom24,
     vol,
-    qualified,
+    eligible,
   };
 }
 
@@ -222,23 +222,25 @@ function allocateTargets(signalsBySymbol, positions) {
       }
     }
 
-    if (sig.qualified) {
+    if (sig.eligible) {
       candidates.push({ symbol, sig });
     } else {
-      targets.set(symbol, { weight: 0, reason: 'disqualified', sig });
+      targets.set(symbol, { weight: 0, reason: 'ineligible', sig });
     }
   }
 
   candidates.sort((a, b) => b.sig.mom24 - a.sig.mom24);
 
   let remainingCap = MAX_TOTAL_EXPOSURE_FRAC;
+  let ranked = 0;
   for (const item of candidates) {
-    if (remainingCap > 1e-9) {
+    if (ranked < TOP_RANK_COUNT && remainingCap > 1e-9) {
       const weight = Math.min(MAX_SYMBOL_EXPOSURE_FRAC, remainingCap);
-      targets.set(item.symbol, { weight, reason: 'qualified_top_mom24', sig: item.sig });
-      remainingCap -= weight;
+      targets.set(item.symbol, { weight, reason: 'eligible_top_mom24', sig: item.sig });
+      remainingCap = Math.max(0, Math.round((remainingCap - weight) * 1e9) / 1e9);
+      ranked += 1;
     } else {
-      targets.set(item.symbol, { weight: 0, reason: 'cap_limit', sig: item.sig });
+      targets.set(item.symbol, { weight: 0, reason: 'rank_or_cap_limit', sig: item.sig });
     }
   }
 
@@ -472,7 +474,7 @@ async function main() {
   };
 
   console.log(
-    `Starting calm-tide-crypto bot v2 (api=${baseUrl}, symbols=${SYMBOLS.join(',')}, commit8=${commit8}, seq=${state.seq}, once=${runOnce})`,
+    `Starting calm-tide-crypto bot v3 (api=${baseUrl}, symbols=${SYMBOLS.join(',')}, commit8=${commit8}, seq=${state.seq}, once=${runOnce})`,
   );
 
   let stopping = false;
