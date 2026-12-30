@@ -31,7 +31,7 @@ const CONFIG = {
   lookHours: Math.max(1, Math.floor(envNum('LOOK_HOURS', 12))),
   maxHoldHours: envNum('MAX_HOLD_HOURS', 48),
   minMom: envNum('MIN_MOM', 0.01),
-  orderSliceFrac: envNum('ORDER_SLICE_FRAC', 0.25),
+  orderSliceFrac: envNum('ORDER_SLICE_FRAC', 0.24),
 };
 
 const UNIVERSE = [
@@ -416,7 +416,6 @@ async function executeEntryLegs(state, targets, equity) {
       filledUnits += Math.round(gotQty * factor);
       notionalSum += gotQty * fillPx;
       filledNotional += gotQty * target.px;
-      if (!(reportedFill > 0)) break;
     }
 
     if (filledUnits > 0) {
